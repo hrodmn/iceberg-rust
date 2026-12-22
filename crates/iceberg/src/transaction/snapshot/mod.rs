@@ -271,6 +271,7 @@ pub(crate) async fn write_added_manifest<'a>(
     snapshot_id: i64,
     content: ManifestContentType,
     partition_spec_id: i32,
+    data_sequence_number: Option<i64>,
     files: impl IntoIterator<Item = &'a DataFile>,
 ) -> Result<ManifestFile> {
     let metadata = table.metadata();
@@ -296,7 +297,9 @@ pub(crate) async fn write_added_manifest<'a>(
         } else {
             // For format version > 1, the snapshot id is inherited from the
             // manifest list, so a rebase does not require rewriting the manifest.
-            builder.build()
+            let mut entry = builder.build();
+            entry.sequence_number = data_sequence_number;
+            entry
         };
         writer.add_entry(entry)?;
     }

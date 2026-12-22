@@ -3600,6 +3600,12 @@ impl core::clone::Clone for iceberg::transaction::ReplaceTableAction
 pub fn iceberg::transaction::ReplaceTableAction::clone(&self) -> iceberg::transaction::ReplaceTableAction
 impl iceberg::transaction::ApplyTransactionAction for iceberg::transaction::ReplaceTableAction
 pub fn iceberg::transaction::ReplaceTableAction::apply(self, tx: iceberg::transaction::Transaction) -> iceberg::Result<iceberg::transaction::Transaction>
+pub struct iceberg::transaction::RewriteFilesAction
+impl iceberg::transaction::RewriteFilesAction
+pub fn iceberg::transaction::RewriteFilesAction::add_data_files(self, files: impl core::iter::traits::collect::IntoIterator<Item = iceberg::spec::DataFile>) -> Self
+pub fn iceberg::transaction::RewriteFilesAction::delete_data_files(self, files: impl core::iter::traits::collect::IntoIterator<Item = iceberg::spec::DataFile>) -> Self
+impl core::clone::Clone for iceberg::transaction::RewriteFilesAction
+pub fn iceberg::transaction::RewriteFilesAction::clone(&self) -> iceberg::transaction::RewriteFilesAction
 pub struct iceberg::transaction::Transaction
 impl iceberg::transaction::Transaction
 pub async fn iceberg::transaction::Transaction::commit(self, catalog: &dyn iceberg::Catalog) -> iceberg::Result<iceberg::table::Table>
@@ -3609,6 +3615,7 @@ pub fn iceberg::transaction::Transaction::new(table: &iceberg::table::Table) -> 
 pub fn iceberg::transaction::Transaction::overwrite(&self) -> iceberg::transaction::OverwriteAction
 pub fn iceberg::transaction::Transaction::replace_sort_order(&self) -> iceberg::transaction::ReplaceSortOrderAction
 pub fn iceberg::transaction::Transaction::replace_table(&self, schema: iceberg::spec::Schema) -> iceberg::transaction::ReplaceTableAction
+pub fn iceberg::transaction::Transaction::rewrite_files(&self) -> iceberg::transaction::RewriteFilesAction
 pub fn iceberg::transaction::Transaction::update_location(&self) -> iceberg::transaction::UpdateLocationAction
 pub fn iceberg::transaction::Transaction::update_schema(&self) -> iceberg::transaction::UpdateSchemaAction
 pub fn iceberg::transaction::Transaction::update_statistics(&self) -> iceberg::transaction::UpdateStatisticsAction
