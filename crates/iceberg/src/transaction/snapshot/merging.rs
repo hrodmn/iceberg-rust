@@ -56,6 +56,8 @@ pub(crate) struct MergingIntent {
     #[builder(default)]
     added_data_files: Vec<DataFile>,
     #[builder(default)]
+    data_sequence_number: Option<i64>,
+    #[builder(default)]
     added_delete_files: Vec<DataFile>,
     #[builder(default)]
     removed_data_files: Vec<DataFile>,
@@ -299,6 +301,10 @@ impl MergingSnapshotProducer {
                         ctx.snapshot_id,
                         content,
                         group.partition_spec.spec_id(),
+                        match content {
+                            ManifestContentType::Data => intent.data_sequence_number,
+                            ManifestContentType::Deletes => None,
+                        },
                         group.data_files.iter().copied(),
                     )
                     .await?,
