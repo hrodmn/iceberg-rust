@@ -32,7 +32,9 @@ use iceberg::{
 };
 use iceberg_property_macro::Properties;
 use sqlx::any::{AnyPoolOptions, AnyQueryResult, AnyRow, install_default_drivers};
-use sqlx::{Any, AnyPool, Column, Executor, Row, Transaction};
+use sqlx::{
+    Any, AnyPool, AssertSqlSafe, Column, Executor, Row, SqlSafeStr, Statement, Transaction,
+};
 
 use crate::error::{
     from_sqlx_error, no_such_namespace_err, no_such_table_err, table_already_exists_err,
@@ -340,12 +342,12 @@ pub enum SchemaVersion {
 impl SchemaVersion {
     /// Detect the schema version of an existing catalog table by introspecting its columns.
     async fn detect(pool: &AnyPool) -> Result<Self> {
-        let catalog_table_description = pool
-            .describe(&format!("SELECT * FROM {CATALOG_TABLE_NAME}"))
+        let statement = pool
+            .prepare(AssertSqlSafe(format!("SELECT * FROM {CATALOG_TABLE_NAME}")).into_sql_str())
             .await
             .map_err(from_sqlx_error)?;
 
-        let has_type_column = catalog_table_description.columns().iter().any(|column| {
+        let has_type_column = statement.columns().iter().any(|column| {
             column
                 .name()
                 .eq_ignore_ascii_case(CATALOG_FIELD_RECORD_TYPE)
@@ -424,7 +426,8 @@ impl SqlCatalog {
             .await
             .map_err(from_sqlx_error)?;
 
-        sqlx::query(&format!(
+        // SQL identifiers in the setup and migration statements are crate constants.
+        sqlx::query(AssertSqlSafe(format!(
             "CREATE TABLE IF NOT EXISTS {CATALOG_TABLE_NAME} (
                 {CATALOG_FIELD_CATALOG_NAME} VARCHAR(255) NOT NULL,
                 {CATALOG_FIELD_TABLE_NAMESPACE} VARCHAR(255) NOT NULL,
@@ -433,19 +436,19 @@ impl SqlCatalog {
                 {CATALOG_FIELD_PREVIOUS_METADATA_LOCATION_PROP} VARCHAR(1000),
                 {CATALOG_FIELD_RECORD_TYPE} VARCHAR(5),
                 PRIMARY KEY ({CATALOG_FIELD_CATALOG_NAME}, {CATALOG_FIELD_TABLE_NAMESPACE}, {CATALOG_FIELD_TABLE_NAME}))"
-        ))
+        )))
         .execute(&pool)
         .await
         .map_err(from_sqlx_error)?;
 
-        sqlx::query(&format!(
+        sqlx::query(AssertSqlSafe(format!(
             "CREATE TABLE IF NOT EXISTS {NAMESPACE_TABLE_NAME} (
                 {CATALOG_FIELD_CATALOG_NAME} VARCHAR(255) NOT NULL,
                 {NAMESPACE_FIELD_NAME} VARCHAR(255) NOT NULL,
                 {NAMESPACE_FIELD_PROPERTY_KEY} VARCHAR(255),
                 {NAMESPACE_FIELD_PROPERTY_VALUE} VARCHAR(1000),
                 PRIMARY KEY ({CATALOG_FIELD_CATALOG_NAME}, {NAMESPACE_FIELD_NAME}, {NAMESPACE_FIELD_PROPERTY_KEY}))"
-        ))
+        )))
         .execute(&pool)
         .await
         .map_err(from_sqlx_error)?;
@@ -469,7 +472,7 @@ impl SqlCatalog {
                     expected_schema_version,
                 );
                 if let Some(migration_sql) = SchemaVersion::V1.migration_sql() {
-                    sqlx::query(&migration_sql)
+                    sqlx::query(AssertSqlSafe(migration_sql))
                         .execute(&pool)
                         .await
                         .map_err(from_sqlx_error)?;
@@ -529,11 +532,11 @@ impl SqlCatalog {
         }
     }
 
-    /// Fetch a vec of AnyRows from a given query
+    /// Fetch rows from a catalog SQL template. Caller-provided values go in `args`.
     async fn fetch_rows(&self, query: &str, args: Vec<Option<&str>>) -> Result<Vec<AnyRow>> {
         let query_with_placeholders = self.replace_placeholders(query);
 
-        let mut sqlx_query = sqlx::query(&query_with_placeholders);
+        let mut sqlx_query = sqlx::query(AssertSqlSafe(query_with_placeholders));
         for arg in args {
             sqlx_query = sqlx_query.bind(arg);
         }
@@ -544,7 +547,7 @@ impl SqlCatalog {
             .map_err(from_sqlx_error)
     }
 
-    /// Execute statements in a transaction, provided or not
+    /// Execute a catalog SQL template in a transaction. Caller-provided values go in `args`.
     async fn execute(
         &self,
         query: &str,
@@ -553,7 +556,7 @@ impl SqlCatalog {
     ) -> Result<AnyQueryResult> {
         let query_with_placeholders = self.replace_placeholders(query);
 
-        let mut sqlx_query = sqlx::query(&query_with_placeholders);
+        let mut sqlx_query = sqlx::query(AssertSqlSafe(query_with_placeholders));
         for arg in args {
             sqlx_query = sqlx_query.bind(arg);
         }
@@ -1349,7 +1352,7 @@ mod tests {
     use regex::Regex;
     use sqlx::any::install_default_drivers;
     use sqlx::migrate::MigrateDatabase;
-    use sqlx::{Column, Executor};
+    use sqlx::{AssertSqlSafe, Column, Executor, SqlSafeStr, Statement};
     use tempfile::TempDir;
 
     use crate::catalog::{
@@ -1727,7 +1730,10 @@ mod tests {
              AFTER INSERT ON {NAMESPACE_TABLE_NAME}
              BEGIN INSERT INTO child VALUES (1); END"
         );
-        catalog.connection.execute(trigger.as_str()).await.unwrap();
+        sqlx::raw_sql(AssertSqlSafe(trigger))
+            .execute(&catalog.connection)
+            .await
+            .unwrap();
 
         let failed_namespace = NamespaceIdent::new("failed".into());
         let error = catalog
@@ -2802,7 +2808,7 @@ mod tests {
     async fn record_type_column_exists(uri: &str) -> bool {
         let probe_pool = sqlx::AnyPool::connect(uri).await.unwrap();
         let column_exists = probe_pool
-            .describe(&format!("SELECT * FROM {CATALOG_TABLE_NAME}"))
+            .prepare(AssertSqlSafe(format!("SELECT * FROM {CATALOG_TABLE_NAME}")).into_sql_str())
             .await
             .expect("connection and query should succeed")
             .columns()

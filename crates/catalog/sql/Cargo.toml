@@ -33,20 +33,21 @@ repository = { workspace = true }
 async-trait = { workspace = true }
 iceberg = { workspace = true }
 iceberg-property-macro = { workspace = true }
-sqlx = { version = "0.8.1", features = ["any"], default-features = false }
+sqlx = { workspace = true, features = ["any"] }
 strum = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
 itertools = { workspace = true }
 regex = { workspace = true }
-sqlx = { version = "0.8.1", features = [
+sqlx = { workspace = true, features = [
   "tls-rustls",
   "runtime-tokio",
   "any",
-  "sqlite",
+  "sqlite-bundled",
+  "sqlite-unlock-notify",
   "migrate",
-], default-features = false }
+] }
 tempfile = { workspace = true }
 tokio = { workspace = true }
 
