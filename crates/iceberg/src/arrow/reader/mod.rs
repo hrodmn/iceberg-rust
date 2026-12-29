@@ -35,6 +35,7 @@ const DEFAULT_RANGE_FETCH_CONCURRENCY: usize = 10;
 const DEFAULT_METADATA_SIZE_HINT: usize = 512 * 1024;
 
 mod file_reader;
+mod geometry;
 mod options;
 mod pipeline;
 mod positional_deletes;
@@ -55,6 +56,7 @@ pub struct ArrowReaderBuilder {
     options: ArrowReaderOptions,
     file_io: FileIO,
     runtime: Runtime,
+    geometry_pruning: Option<geometry::GeometryPruning>,
 }
 
 impl ArrowReaderBuilder {
@@ -64,6 +66,7 @@ impl ArrowReaderBuilder {
             options: ArrowReaderOptions::default(),
             file_io,
             runtime,
+            geometry_pruning: None,
         }
     }
 
@@ -76,6 +79,19 @@ impl ArrowReaderBuilder {
     /// Replaces Parquet I/O settings while preserving other reader settings.
     pub fn with_parquet_options(mut self, options: ParquetReadOptions) -> Self {
         self.options = self.options.with_parquet_options(options);
+        self
+    }
+
+    /// Adds a conservative geometry row-group hint; callers must still apply exact intersection.
+    ///
+    /// Envelopes are inclusive `[xmin, ymin, xmax, ymax]` bounds in CRS84, combined
+    /// with OR. Invalid or empty hints do not prune; wrapped queries must be split
+    /// into ordinary envelopes. Only planar default-CRS geometry is eligible.
+    pub fn with_geometry_pruning(mut self, field_id: i32, envelopes: Vec<[f64; 4]>) -> Self {
+        self.geometry_pruning = Some(geometry::GeometryPruning {
+            field_id,
+            envelopes,
+        });
         self
     }
 
@@ -97,6 +113,7 @@ impl ArrowReaderBuilder {
                 self.runtime.clone(),
             ),
             runtime: self.runtime.clone(),
+            geometry_pruning: self.geometry_pruning,
         }
     }
 }
@@ -107,6 +124,7 @@ pub struct ArrowReader {
     options: ArrowReaderOptions,
     file_io: FileIO,
     delete_file_loader: CachingDeleteFileLoader,
+    geometry_pruning: Option<geometry::GeometryPruning>,
 
     runtime: Runtime,
 }
