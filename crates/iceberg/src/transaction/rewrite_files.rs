@@ -15,9 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
+use uuid::Uuid;
 
 use crate::error::{Result, invalid_data};
 use crate::spec::{DataContentType, DataFile, Operation, TableMetadataRef};
@@ -37,6 +38,8 @@ use crate::transaction::{ActionCommit, TransactionAction};
 #[derive(Clone)]
 pub struct RewriteFilesAction {
     base: TableMetadataRef,
+    commit_uuid: Option<Uuid>,
+    snapshot_properties: HashMap<String, String>,
     removed: Vec<DataFile>,
     added: Vec<DataFile>,
 }
@@ -45,6 +48,8 @@ impl RewriteFilesAction {
     pub(crate) fn new(table: &Table) -> Self {
         Self {
             base: table.metadata_ref(),
+            commit_uuid: None,
+            snapshot_properties: HashMap::new(),
             removed: Vec::new(),
             added: Vec::new(),
         }
@@ -61,6 +66,23 @@ impl RewriteFilesAction {
         self.added.extend(files);
         self
     }
+
+    /// Set commit UUID for the snapshot.
+    ///
+    /// The UUID names the metadata files this action writes, so it must be
+    /// unique to one execution of one action.
+    pub fn set_commit_uuid(mut self, commit_uuid: Uuid) -> Self {
+        self.commit_uuid = Some(commit_uuid);
+        self
+    }
+
+    /// Set snapshot summary properties.
+    ///
+    /// Computed summary metrics take precedence over colliding keys.
+    pub fn set_snapshot_properties(mut self, snapshot_properties: HashMap<String, String>) -> Self {
+        self.snapshot_properties = snapshot_properties;
+        self
+    }
 }
 
 #[async_trait]
@@ -70,7 +92,9 @@ impl TransactionAction for RewriteFilesAction {
     fn new_state(&self) -> Self::State {
         MergingSnapshotProducer::new(
             MergingIntent::builder()
+                .commit_uuid(self.commit_uuid.unwrap_or_else(Uuid::now_v7))
                 .operation(Operation::Replace)
+                .snapshot_properties(self.snapshot_properties.clone())
                 .data_sequence_number(self.base.current_snapshot().map(|s| s.sequence_number()))
                 .removed_data_files(self.removed.clone())
                 .added_data_files(self.added.clone())
@@ -223,6 +247,79 @@ mod tests {
             }
             live.sort();
             assert_eq!(live, expected);
+        }
+    }
+
+    /// Appends `a` and `b`, then replaces them with `new` using the given setters.
+    async fn rewrite_with(properties: HashMap<String, String>, commit_uuid: Option<Uuid>) -> Table {
+        let catalog = new_memory_catalog().await;
+        let table = make_v3_minimal_table_in_catalog(&catalog).await;
+        let a = data_file(&table, "a", 1);
+        let b = data_file(&table, "b", 2);
+        let tx = Transaction::new(&table);
+        let table = tx
+            .fast_append()
+            .add_data_files([a.clone(), b.clone()])
+            .apply(tx)
+            .unwrap()
+            .commit(&catalog)
+            .await
+            .unwrap();
+        let tx = Transaction::new(&table);
+        let mut action = tx
+            .rewrite_files()
+            .delete_data_files([a, b])
+            .add_data_files([data_file(&table, "new", 3)])
+            .set_snapshot_properties(properties);
+        if let Some(uuid) = commit_uuid {
+            action = action.set_commit_uuid(uuid);
+        }
+        action.apply(tx).unwrap().commit(&catalog).await.unwrap();
+        catalog.load_table(table.identifier()).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn caller_properties_reach_the_replace_summary_but_not_metrics() {
+        let result = rewrite_with(
+            HashMap::from([
+                ("icestac.work-id".to_owned(), "work-1".to_owned()),
+                ("added-data-files".to_owned(), "99".to_owned()),
+                ("deleted-records".to_owned(), "not-a-number".to_owned()),
+            ]),
+            None,
+        )
+        .await;
+        let child = result.metadata().current_snapshot().unwrap();
+        assert_eq!(child.summary().operation, Operation::Replace);
+        let summary = &child.summary().additional_properties;
+        assert_eq!(summary["icestac.work-id"], "work-1");
+        assert_eq!(summary["added-data-files"], "1");
+        assert_eq!(summary["deleted-records"], "3");
+        assert_eq!(summary["total-records"], "3");
+    }
+
+    #[tokio::test]
+    async fn commit_uuid_names_replace_manifests_and_manifest_list() {
+        let uuid = Uuid::now_v7();
+        let result = rewrite_with(HashMap::new(), Some(uuid)).await;
+        let child = result.metadata().current_snapshot().unwrap();
+        let uuid = uuid.to_string();
+        assert!(
+            child.manifest_list().contains(&uuid),
+            "{}",
+            child.manifest_list()
+        );
+        let list = result.manifest_list_reader(child).load().await.unwrap();
+        // Manifests this commit wrote carry its UUID. Inherited ones keep their own.
+        let written: Vec<_> = list
+            .entries()
+            .iter()
+            .filter(|m| m.added_snapshot_id == child.snapshot_id())
+            .map(|m| m.manifest_path.as_str())
+            .collect();
+        assert!(!written.is_empty());
+        for path in written {
+            assert!(path.contains(&uuid), "{path}");
         }
     }
 
