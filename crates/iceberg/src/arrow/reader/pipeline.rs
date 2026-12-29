@@ -82,6 +82,7 @@ impl ArrowReader {
                 .delete_file_loader
                 .with_scan_metrics(scan_metrics.clone()),
             row_group_filtering_enabled: self.options.row_group_filtering_enabled(),
+            geometry_pruning: self.geometry_pruning,
             row_selection_enabled: self.options.row_selection_enabled(),
             bloom_filter_enabled: self.options.bloom_filter_enabled(),
             parquet_read_options: self.options.parquet_options().clone(),
@@ -138,6 +139,7 @@ struct FileScanTaskReader {
     file_io: FileIO,
     delete_file_loader: CachingDeleteFileLoader,
     row_group_filtering_enabled: bool,
+    geometry_pruning: Option<super::geometry::GeometryPruning>,
     row_selection_enabled: bool,
     bloom_filter_enabled: bool,
     parquet_read_options: ParquetReadOptions,
@@ -537,6 +539,20 @@ impl FileScanTaskReader {
             selected_row_group_indices = Some(byte_range_filtered_row_groups);
         }
 
+        if self.row_group_filtering_enabled
+            && let Some(hint) = &self.geometry_pruning
+        {
+            let candidates = candidate_row_groups(
+                selected_row_group_indices.as_deref(),
+                record_batch_stream_builder.metadata().num_row_groups(),
+            );
+            selected_row_group_indices = Some(hint.select(
+                record_batch_stream_builder.metadata(),
+                task.schema(),
+                &candidates,
+            ));
+        }
+
         let mut row_filter_predicates: Vec<Box<dyn ArrowPredicate>> = Vec::new();
 
         if let Some(predicate) = final_predicate {
@@ -675,6 +691,15 @@ impl FileScanTaskReader {
         if let Some(row_selection) = row_selection {
             record_batch_stream_builder =
                 record_batch_stream_builder.with_row_selection(row_selection);
+        }
+
+        if std::env::var_os("ICESTAC_PRUNE_TRACE").is_some() {
+            let total = record_batch_stream_builder.metadata().num_row_groups();
+            let selected = selected_row_group_indices.as_ref().map_or(total, Vec::len);
+            eprintln!(
+                "ICESTAC_PRUNE_TRACE groups selected={selected} total={total} hint={}",
+                self.geometry_pruning.is_some()
+            );
         }
 
         if let Some(selected_row_group_indices) = selected_row_group_indices {

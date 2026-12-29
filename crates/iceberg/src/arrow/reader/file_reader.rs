@@ -90,6 +90,11 @@ impl AsyncFileReader for ArrowFileReader {
                 .try_collect()
                 .await?;
 
+            if std::env::var_os("ICESTAC_PRUNE_TRACE").is_some() {
+                let lengths: Vec<usize> = fetched.iter().map(Bytes::len).collect();
+                eprintln!("ICESTAC_PRUNE_TRACE completed_range_lengths={lengths:?}");
+            }
+
             // Slice the fetched data back into the originally requested ranges.
             Ok(ranges
                 .iter()
