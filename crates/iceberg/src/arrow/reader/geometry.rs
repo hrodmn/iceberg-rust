@@ -75,6 +75,7 @@ impl GeometryPruning {
         };
         if matches.next().is_some()
             || column.path().parts().len() != 1
+            || column.max_rep_level() != 0
             || column.physical_type() != PhysicalType::BYTE_ARRAY
         {
             return candidates.to_vec();
@@ -292,6 +293,223 @@ mod tests {
                 })
                 .collect();
             assert_eq!(positions, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn reader_does_not_prune_using_fallback_field_ids() {
+        use arrow_array::{Int64Array, LargeBinaryArray, RecordBatch};
+        use arrow_schema::Schema as ArrowSchema;
+        use futures::TryStreamExt;
+        use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
+        use parquet::file::properties::WriterProperties;
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+
+        use crate::arrow::ArrowReaderBuilder;
+        use crate::io::FileIO;
+        use crate::metadata_columns::RESERVED_FIELD_ID_POS;
+        use crate::runtime::Runtime;
+        use crate::scan::{FileScanTask, FileScanTaskStream};
+        use crate::spec::DataFileFormat;
+
+        let (schema, _) = fixture();
+        let schema = Arc::new(schema);
+        let original = schema_to_arrow_schema(&schema).unwrap();
+        let mut field_metadata = original.field(0).metadata().clone();
+        field_metadata.remove(PARQUET_FIELD_ID_META_KEY);
+        let field = original.field(0).clone().with_metadata(field_metadata);
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![field]));
+        let points: Vec<Vec<u8>> = [-100.0_f64, 0.0, 100.0]
+            .into_iter()
+            .map(|x| {
+                let mut wkb = vec![1, 1, 0, 0, 0];
+                wkb.extend(x.to_le_bytes());
+                wkb.extend(0.0_f64.to_le_bytes());
+                wkb
+            })
+            .collect();
+        let batch = RecordBatch::try_new(arrow_schema.clone(), vec![Arc::new(
+            LargeBinaryArray::from_iter_values(points.iter().map(Vec::as_slice)),
+        )])
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("idless.parquet");
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(1))
+            .build();
+        let mut writer = ArrowWriter::try_new(
+            std::fs::File::create(&path).unwrap(),
+            arrow_schema,
+            Some(props),
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let metadata = SerializedFileReader::new(std::fs::File::open(&path).unwrap())
+            .unwrap()
+            .metadata()
+            .clone();
+        assert!(
+            !metadata
+                .file_metadata()
+                .schema_descr()
+                .column(0)
+                .get_basic_info()
+                .has_id()
+        );
+        assert!(metadata.row_groups().iter().all(|group| {
+            group
+                .column(0)
+                .geo_statistics()
+                .and_then(|stats| stats.bounding_box())
+                .is_some()
+        }));
+        let task = FileScanTask::builder()
+            .with_file_size_in_bytes(std::fs::metadata(&path).unwrap().len())
+            .with_start(0)
+            .with_length(0)
+            .with_data_file_path(path.to_str().unwrap().to_string())
+            .with_data_file_format(DataFileFormat::Parquet)
+            .with_schema(schema)
+            .with_project_field_ids(vec![1, RESERVED_FIELD_ID_POS])
+            .with_case_sensitive(false)
+            .build()
+            .unwrap();
+        let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+            .with_geometry_pruning(1, vec![[-1.0, -1.0, 1.0, 1.0]])
+            .build();
+        let tasks = Box::pin(futures::stream::iter(vec![Ok(task)])) as FileScanTaskStream;
+        let batches = reader
+            .read(tasks)
+            .unwrap()
+            .stream()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let positions: Vec<i64> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(positions, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn only_unambiguous_physical_geometry_ids_prune() {
+        use parquet::basic::Repetition;
+        use parquet::schema::types::{SchemaDescriptor, Type as ParquetType};
+
+        let (schema, _) = fixture();
+        let leaf = |name, id, logical, repetition| {
+            Arc::new(
+                ParquetType::primitive_type_builder(name, PhysicalType::BYTE_ARRAY)
+                    .with_id(id)
+                    .with_logical_type(logical)
+                    .with_repetition(repetition)
+                    .build()
+                    .unwrap(),
+            )
+        };
+        let geom = || Some(LogicalType::geometry(None));
+        let group = |fields| {
+            Arc::new(
+                ParquetType::group_type_builder("schema")
+                    .with_fields(fields)
+                    .build()
+                    .unwrap(),
+            )
+        };
+        let nested = Arc::new(
+            ParquetType::group_type_builder("nested")
+                .with_repetition(Repetition::OPTIONAL)
+                .with_fields(vec![leaf("geo", Some(1), geom(), Repetition::OPTIONAL)])
+                .build()
+                .unwrap(),
+        );
+        let cases = [
+            (
+                group(vec![leaf("renamed", Some(1), geom(), Repetition::OPTIONAL)]),
+                vec![],
+            ),
+            (
+                group(vec![leaf("geo", None, geom(), Repetition::OPTIONAL)]),
+                vec![0],
+            ),
+            (
+                group(vec![leaf("geo", Some(2), geom(), Repetition::OPTIONAL)]),
+                vec![0],
+            ),
+            (
+                group(vec![
+                    leaf("geo", Some(1), geom(), Repetition::OPTIONAL),
+                    leaf("other", Some(1), geom(), Repetition::OPTIONAL),
+                ]),
+                vec![0],
+            ),
+            (group(vec![nested]), vec![0]),
+            (
+                group(vec![leaf("geo", Some(1), geom(), Repetition::REPEATED)]),
+                vec![0],
+            ),
+            (
+                group(vec![leaf("geo", Some(1), None, Repetition::OPTIONAL)]),
+                vec![0],
+            ),
+            (
+                group(vec![leaf(
+                    "geo",
+                    Some(1),
+                    Some(LogicalType::geometry(Some("EPSG:3857".to_string()))),
+                    Repetition::OPTIONAL,
+                )]),
+                vec![0],
+            ),
+            (
+                group(vec![leaf(
+                    "geo",
+                    Some(1),
+                    Some(LogicalType::geography(None, None)),
+                    Repetition::OPTIONAL,
+                )]),
+                vec![0],
+            ),
+        ];
+        let hint = GeometryPruning {
+            field_id: 1,
+            envelopes: vec![[20.0, 20.0, 30.0, 30.0]],
+        };
+        for (root, expected) in cases {
+            let descriptor = Arc::new(SchemaDescriptor::new(root));
+            let columns = descriptor
+                .columns()
+                .iter()
+                .map(|col| {
+                    ColumnChunkMetaData::builder(col.clone())
+                        .set_geo_statistics(Box::new(GeospatialStatistics::new(
+                            Some(BoundingBox::new(0.0, 1.0, 0.0, 1.0)),
+                            None,
+                        )))
+                        .build()
+                        .unwrap()
+                })
+                .collect();
+            let row_group = RowGroupMetaData::builder(descriptor.clone())
+                .set_column_metadata(columns)
+                .build()
+                .unwrap();
+            let file = FileMetaData::new(2, 1, None, None, descriptor, None);
+            let metadata = ParquetMetaDataBuilder::new(file)
+                .add_row_group(row_group)
+                .build();
+            assert_eq!(hint.select(&metadata, &schema, &[0]), expected);
         }
     }
 

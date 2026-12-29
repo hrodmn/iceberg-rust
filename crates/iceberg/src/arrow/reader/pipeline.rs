@@ -693,15 +693,6 @@ impl FileScanTaskReader {
                 record_batch_stream_builder.with_row_selection(row_selection);
         }
 
-        if std::env::var_os("ICESTAC_PRUNE_TRACE").is_some() {
-            let total = record_batch_stream_builder.metadata().num_row_groups();
-            let selected = selected_row_group_indices.as_ref().map_or(total, Vec::len);
-            eprintln!(
-                "ICESTAC_PRUNE_TRACE groups selected={selected} total={total} hint={}",
-                self.geometry_pruning.is_some()
-            );
-        }
-
         if let Some(selected_row_group_indices) = selected_row_group_indices {
             record_batch_stream_builder =
                 record_batch_stream_builder.with_row_groups(selected_row_group_indices);

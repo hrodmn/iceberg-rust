@@ -2081,6 +2081,174 @@ mod tests {
             .collect()
     }
 
+    #[tokio::test]
+    async fn test_geometry_hint_with_deletes_predicate_and_reader_options() {
+        use arrow_array::LargeBinaryArray;
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+
+        use crate::arrow::schema_to_arrow_schema;
+        use crate::metadata_columns::RESERVED_FIELD_ID_POS;
+        use crate::spec::GeometryType;
+
+        let tmp = TempDir::new().unwrap();
+        let loc = tmp.path().to_str().unwrap();
+        let schema = |geometry_name| {
+            Arc::new(
+                Schema::builder()
+                    .with_fields(vec![
+                        NestedField::optional(
+                            1,
+                            geometry_name,
+                            Type::Primitive(PrimitiveType::Geometry(GeometryType::default())),
+                        )
+                        .into(),
+                        NestedField::required(2, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                    ])
+                    .build()
+                    .unwrap(),
+            )
+        };
+        let file_schema = schema("old_geo");
+        let table_schema = schema("renamed_geo");
+        let arrow_schema = Arc::new(schema_to_arrow_schema(&file_schema).unwrap());
+        let points: Vec<Vec<u8>> = [
+            -100.0_f64, -100.0, -100.0, 0.0, 0.0, 0.0, 100.0, 100.0, 100.0, 0.0, 0.0, 0.0,
+        ]
+        .into_iter()
+        .map(|x| {
+            let mut wkb = vec![1, 1, 0, 0, 0];
+            wkb.extend(x.to_le_bytes());
+            wkb.extend(0.0_f64.to_le_bytes());
+            wkb
+        })
+        .collect();
+        let batch = RecordBatch::try_new(arrow_schema.clone(), vec![
+            Arc::new(LargeBinaryArray::from_iter_values(
+                points.iter().map(Vec::as_slice),
+            )),
+            Arc::new(Int64Array::from_iter_values(0..12)),
+        ])
+        .unwrap();
+        let data_path = format!("{loc}/data.parquet");
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(3))
+            .set_bloom_filter_enabled(true)
+            .build();
+        let mut writer =
+            ArrowWriter::try_new(File::create(&data_path).unwrap(), arrow_schema, Some(props))
+                .unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let metadata = SerializedFileReader::new(File::open(&data_path).unwrap())
+            .unwrap()
+            .metadata()
+            .clone();
+        assert_eq!(metadata.num_row_groups(), 4);
+        assert!(metadata.row_groups().iter().all(|group| {
+            group
+                .column(0)
+                .geo_statistics()
+                .and_then(|stats| stats.bounding_box())
+                .is_some()
+        }));
+
+        let pos_path = format!("{loc}/pos.parquet");
+        eqd_write(
+            &pos_path,
+            Arc::new(ArrowSchema::new(vec![
+                eqd_field("file_path", DataType::Utf8, 2147483546, false),
+                eqd_field("pos", DataType::Int64, 2147483545, false),
+            ])),
+            vec![
+                Arc::new(StringArray::from(vec![data_path.as_str(); 3])),
+                Arc::new(Int64Array::from(vec![1, 4, 10])),
+            ],
+        );
+        let pos_delete = FileScanTaskDeleteFile::builder()
+            .with_file_path(pos_path.clone())
+            .with_file_size_in_bytes(std::fs::metadata(&pos_path).unwrap().len())
+            .with_file_type(DataContentType::PositionDeletes)
+            .with_file_format(DataFileFormat::Parquet)
+            .with_partition_spec_id(0)
+            .build()
+            .unwrap();
+        let eq_path = format!("{loc}/eq.parquet");
+        eqd_write(
+            &eq_path,
+            Arc::new(ArrowSchema::new(vec![eqd_field(
+                "id",
+                DataType::Int64,
+                2,
+                false,
+            )])),
+            vec![Arc::new(Int64Array::from(vec![5, 9]))],
+        );
+        let eq_delete = eqd_delete_file(&eq_path, vec![2]);
+        let predicate = Reference::new("id")
+            .is_in((4..12).map(Datum::long))
+            .bind(table_schema.clone(), true)
+            .unwrap();
+
+        for (page, bloom) in [(false, false), (true, false), (false, true), (true, true)] {
+            for (hint, deletes, expected) in [
+                (false, vec![], vec![4, 5, 6, 7, 8, 9, 10, 11]),
+                (true, vec![], vec![4, 5, 9, 10, 11]),
+                (true, vec![pos_delete.clone()], vec![5, 9, 11]),
+                (true, vec![eq_delete.clone()], vec![4, 10, 11]),
+                (true, vec![pos_delete.clone(), eq_delete.clone()], vec![11]),
+            ] {
+                let task = FileScanTask::builder()
+                    .with_file_size_in_bytes(std::fs::metadata(&data_path).unwrap().len())
+                    .with_start(0)
+                    .with_length(0)
+                    .with_data_file_path(data_path.clone())
+                    .with_data_file_format(DataFileFormat::Parquet)
+                    .with_schema(table_schema.clone())
+                    .with_project_field_ids(vec![1, 2, RESERVED_FIELD_ID_POS])
+                    .with_deletes(deletes)
+                    .with_predicate(Some(predicate.clone()))
+                    .with_case_sensitive(false)
+                    .build()
+                    .unwrap();
+                let mut builder =
+                    ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+                        .with_options(
+                            ReaderOptions::builder()
+                                .with_row_selection_enabled(page)
+                                .with_bloom_filter_enabled(bloom)
+                                .build(),
+                        );
+                if hint {
+                    builder = builder.with_geometry_pruning(1, vec![[-1.0, -1.0, 1.0, 1.0]]);
+                }
+                let tasks = Box::pin(futures::stream::iter(vec![Ok(task)])) as FileScanTaskStream;
+                let batches = builder
+                    .build()
+                    .read(tasks)
+                    .unwrap()
+                    .stream()
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    eqd_collect_i64(&batches, 1),
+                    expected,
+                    "page={page} bloom={bloom} hint={hint}"
+                );
+                assert_eq!(
+                    eqd_collect_i64(&batches, 2),
+                    expected,
+                    "absolute positions: page={page} bloom={bloom} hint={hint}"
+                );
+                assert!(
+                    batches
+                        .iter()
+                        .all(|batch| batch.schema().field(0).name() == "renamed_geo")
+                );
+            }
+        }
+    }
+
     // A single-column equality delete removes exactly the matching rows.
     #[tokio::test]
     async fn test_eq_delete_single_column_filters_matching_rows() {
