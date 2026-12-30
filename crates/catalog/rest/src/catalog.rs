@@ -28,6 +28,7 @@ use iceberg::io::{
     ADLS_SAS_TOKEN, FileIO, FileIOBuilder, GCS_TOKEN, S3_SESSION_TOKEN, StorageConfig,
     StorageCredential, StorageFactory,
 };
+use iceberg::spec::TableProperties;
 use iceberg::table::Table;
 use iceberg::{
     Catalog, CatalogBuilder, CommitErrorKind, Error, ErrorKind, Namespace, NamespaceIdent, Result,
@@ -1015,6 +1016,10 @@ impl SessionCatalog for RestSessionCatalog {
         let client = &self.client;
 
         let table_ident = TableIdent::new(namespace.clone(), creation.name.clone());
+        let mut properties = creation.properties;
+        properties
+            .entry(TableProperties::PROPERTY_FORMAT_VERSION.to_owned())
+            .or_insert_with(|| (creation.format_version as u8).to_string());
 
         let request = HttpRequest::build(
             client
@@ -1037,7 +1042,7 @@ impl SessionCatalog for RestSessionCatalog {
                     }),
                     write_order: creation.sort_order,
                     stage_create: Some(false),
-                    properties: creation.properties,
+                    properties,
                 }),
         )?;
 
@@ -5526,7 +5531,8 @@ mod tests {
         let create_table_mock = server
             .mock("POST", "/v1/namespaces/ns1/tables")
             .match_body(Matcher::PartialJson(json!({
-                "partition-spec": {"spec-id": 3}
+                "partition-spec": {"spec-id": 3},
+                "properties": {"format-version": "3"}
             })))
             .with_status(200)
             .with_body_from_file(format!(
@@ -5551,6 +5557,7 @@ mod tests {
                     .build()
                     .unwrap(),
             )
+            .properties([("format-version".to_string(), "3".to_string())])
             .partition_spec(UnboundPartitionSpec::builder().with_spec_id(3).build())
             .build();
 
@@ -5576,7 +5583,8 @@ mod tests {
         let create_table_mock = server
             .mock("POST", "/v1/namespaces/ns1/tables")
             .match_body(Matcher::PartialJson(json!({
-                "partition-spec": {"spec-id": 0}
+                "partition-spec": {"spec-id": 0},
+                "properties": {"format-version": "3", "owner": "testx"}
             })))
             .with_status(200)
             .with_body_from_file(format!(
@@ -5606,6 +5614,7 @@ mod tests {
                     .build()
                     .unwrap(),
             )
+            .format_version(FormatVersion::V3)
             .properties(HashMap::from([("owner".to_string(), "testx".to_string())]))
             .partition_spec(
                 UnboundPartitionSpec::builder()
